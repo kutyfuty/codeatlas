@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.3 (2026-11-29)
+
+Thanks to @tondad80-dev (#16) and @kalidatuna (#17).
+- MCP `find_cycles_and_dead_code`: new `file` prefix filter and `include_tests` flag (test files are excluded by default); results are sorted by file and line before `limit`, and `total_unreferenced` reports the full count.
+- New [boundary rule examples](docs/examples/) for Django, React/Next.js, clean/hexagonal architecture and FastAPI, linked from "Architecture rules in CI".
+
 ## 0.9.2 (2026-11-29)
 
 Thanks to @tondad80-dev for both changes (#14, #15).
