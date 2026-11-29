@@ -162,8 +162,11 @@ def test_mcp_stdio_newline_and_content_length_framing(tmp_path: Path) -> None:
     # Notification without id must not emit a response
     assert len(lines) == 8
     assert lines[0]["result"]["serverInfo"]["name"] == "codeatlas"
-    tool_names = {t["name"] for t in lines[2]["result"]["tools"]}
-    assert {"get_overview", "blast_radius", "trace_path", "find_cycles_and_dead_code"} <= tool_names
+    tools = {tool["name"]: tool for tool in lines[2]["result"]["tools"]}
+    assert {"get_overview", "blast_radius", "trace_path", "find_cycles_and_dead_code"} <= tools.keys()
+    dead_code_args = tools["find_cycles_and_dead_code"]["inputSchema"]["properties"]
+    assert dead_code_args["file"]["type"] == "string"
+    assert dead_code_args["include_tests"]["default"] is False
 
     blast_payload = json.loads(lines[4]["result"]["content"][0]["text"])
     assert blast_payload["summary"]["impacted_symbol_count"] >= 3
@@ -181,6 +184,34 @@ def test_mcp_stdio_newline_and_content_length_framing(tmp_path: Path) -> None:
     body = raw_out.split("\r\n\r\n", 1)[1]
     callers_resp = json.loads(json.loads(body)["result"]["content"][0]["text"])
     assert callers_resp["found"] is True
+
+
+def test_mcp_dead_code_filters_and_sorts_before_limit(tmp_path: Path) -> None:
+    files = {
+        "src/api/a.py": "def zebra():\n    pass\n\ndef alpha():\n    pass\n",
+        "src/api/z.py": "def last():\n    pass\n",
+        "src/api/test_api.py": "def unused_helper():\n    pass\n",
+        "src/elsewhere.py": "def outside():\n    pass\n",
+    }
+    for name, source in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    graph = scan_directory(tmp_path)
+    graph.nodes.sort(key=lambda node: (node.file, node.start_line), reverse=True)
+    server = CodeAtlasMCPServer(tmp_path, graph)
+
+    cases = [
+        ({"limit": 2}, 4, ["zebra", "alpha"]),
+        ({"file": "src/api/"}, 3, ["zebra", "alpha", "last"]),
+        ({"file": r".\src\api\test_api.py", "include_tests": True}, 1, ["unused_helper"]),
+        ({"file": "missing/"}, 0, []),
+    ]
+    for arguments, total, names in cases:
+        result = server.call_tool("find_cycles_and_dead_code", arguments)
+        assert result.get("total_unreferenced") == total
+        assert [node["name"] for node in result["unreferenced"]] == names
 
 
 def test_http_api_impact_check_and_export_aliases(tmp_path: Path) -> None:
