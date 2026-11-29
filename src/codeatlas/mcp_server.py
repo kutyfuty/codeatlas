@@ -9,11 +9,13 @@ from typing import Any, TextIO
 
 from . import __version__
 from .analysis import (
+    _strip_dot_slash,
     compare_graphs,
     bridge_symbols,
     compute_impact,
     untested_hotspots,
     evaluate_check,
+    is_test_path,
     load_config,
     resolve_symbols,
     scan_git_ref,
@@ -128,7 +130,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": "List circular call dependencies, unreferenced symbols, and architectural rule violations.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"limit": {"type": "integer", "default": 30}},
+                "properties": {
+                    "file": {"type": "string", "description": "Optional file path prefix, such as src/api/"},
+                    "include_tests": {"type": "boolean", "default": False, "description": "Include test files"},
+                    "limit": {
+                        "type": "integer", "default": 30,
+                        "description": "Maximum returned symbols (total_unreferenced counts all matches)",
+                    },
+                },
             },
         },
         {
@@ -404,6 +413,14 @@ class CodeAtlasMCPServer:
 
         if name == "find_cycles_and_dead_code":
             limit = max(1, min(100, int(arguments.get("limit") or 30)))
+            file_prefix = _strip_dot_slash(str(arguments.get("file") or "").replace("\\", "/"))
+            include_tests = arguments.get("include_tests") is True
+            unreferenced = sorted(
+                (node for node in self.graph.nodes
+                 if node.is_unreferenced and node.file.startswith(file_prefix)
+                 and (include_tests or not is_test_path(node.file))),
+                key=lambda node: (node.file, node.start_line),
+            )
             dead = [
                 {
                     "id": n.id,
@@ -412,14 +429,14 @@ class CodeAtlasMCPServer:
                     "file": n.file,
                     "line": n.start_line,
                 }
-                for n in self.graph.nodes
-                if n.is_unreferenced
-            ][:limit]
+                for n in unreferenced[:limit]
+            ]
             cfg = load_config(self.root)
             chk = evaluate_check(self.graph, cfg)
             return {
                 "cycles": self.graph.cycles,
                 "unreferenced": dead,
+                "total_unreferenced": len(unreferenced),
                 "rule_violations": chk["violations"],
             }
 
