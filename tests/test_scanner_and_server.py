@@ -81,6 +81,78 @@ class B:
     assert ("classes.py::B.run", "classes.py::A.validate") not in edge_pairs
 
 
+def test_scanner_resolves_typed_java_local_calls_across_files(tmp_path: Path) -> None:
+    service_dir = tmp_path / "svc"
+    service_dir.mkdir()
+    for owner in ("Repo", "OtherRepo"):
+        (service_dir / f"{owner}.java").write_text(
+            f"package svc;\npublic class {owner} {{\n"
+            "    public int find(int id) { return id; }\n}\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "App.java").write_text(
+        """\
+import svc.Repo;
+import svc.OtherRepo;
+
+public class App {
+    public static void main(String[] args) {
+        Repo repo = new Repo();
+        var other = new OtherRepo();
+        repo.find(1);
+        other.find(2);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    calls = {
+        e.target: e.call_count for e in scan_directory(tmp_path).edges
+        if e.source == "App.java::App.main" and e.target.endswith(".find")
+    }
+    assert calls == {
+        "svc/Repo.java::Repo.find": 1,
+        "svc/OtherRepo.java::OtherRepo.find": 1,
+    }
+
+
+def test_scanner_resolves_typed_cpp_locals_in_their_block_scope(tmp_path: Path) -> None:
+    (tmp_path / "engine.cpp").write_text(
+        """\
+class BackupEngine {
+public:
+    void start();
+};
+class Engine {
+public:
+    void start();
+};
+
+void BackupEngine::start() {}
+void Engine::start() {}
+
+int main() {
+    Engine engine;
+    BackupEngine backup;
+    engine.start();
+    {
+        BackupEngine engine;
+        engine.start();
+    }
+    engine.start();
+    backup.start();
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    calls = {
+        e.target: e.call_count for e in scan_directory(tmp_path).edges
+        if e.source == "engine.cpp::main"
+    }
+    assert calls == {"engine.cpp::Engine.start": 2, "engine.cpp::BackupEngine.start": 2}
+
+
 def test_scanner_disambiguates_imports_by_path_and_local_shadowing(tmp_path: Path) -> None:
     (tmp_path / "other").mkdir()
     (tmp_path / "subpkg").mkdir()

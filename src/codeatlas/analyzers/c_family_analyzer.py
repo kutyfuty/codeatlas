@@ -76,11 +76,64 @@ _IMPLICIT_NAMES = {
     "cpp": {"main"},
 }
 _MEMBER_CALL_RE = re.compile(r"""(?:\.|->|::)([A-Za-z_]\w*)\s*\(""")
+_LOCAL_EVENTS_RE = re.compile(
+    r"(?P<delimiter>[{}()])"
+    r"|(?:\A|(?<=[{};]))\s*(?:(?:const|final|static|volatile)\s+)*"
+    r"(?P<type>[A-Za-z_]\w*)\s+(?P<local>[A-Za-z_]\w*)\s*(?:=(?!=)|(?=;))"
+    r"|(?<![.\w:])(?P<receiver>[A-Za-z_]\w*)\s*\.\s*(?P<method>[A-Za-z_]\w*)\s*(?=\()"
+)
+_NEW_LOCAL_TYPE_RE = re.compile(r"\s*new\s+([A-Za-z_]\w*)\s*\(")
 
 
 def _extract_calls(body: str, keywords: frozenset[str] = _C_FAMILY_KEYWORDS) -> list[str]:
     calls = [m.group(1) for m in _CALL_RE.finditer(body) if m.group(1) not in keywords]
     calls.extend(m.group(1) for m in _MEMBER_CALL_RE.finditer(body) if m.group(1) not in keywords)
+    return calls
+
+
+def _typed_local_calls(body: str, language: str) -> dict[int, tuple[str, str]]:
+    """Find direct member calls on simple block-local declarations in a masked body."""
+    scopes: list[tuple[int, dict[str, str | None]]] = [(0, {})]
+    parentheses = 0
+    calls: dict[int, tuple[str, str]] = {}
+    keywords = _LANG_KEYWORDS[language]
+
+    for event in _LOCAL_EVENTS_RE.finditer(body):
+        delimiter = event["delimiter"]
+        if delimiter == "{":
+            scopes.append((parentheses, {}))
+        elif delimiter == "}" and len(scopes) > 1:
+            scopes.pop()
+        elif delimiter == "(":
+            parentheses += 1
+        elif delimiter == ")":
+            parentheses = max(0, parentheses - 1)
+        elif event["type"] and parentheses == scopes[-1][0]:
+            declared_type = event["type"]
+            if declared_type in keywords:
+                continue
+            owner = declared_type
+            if language == "java" and declared_type == "var":
+                initializer = _NEW_LOCAL_TYPE_RE.match(body, event.end())
+                owner = initializer[1] if initializer else None
+            elif language == "cpp" and declared_type == "auto":
+                owner = None
+            scopes[-1][1][event["local"]] = owner
+        elif event["receiver"] and event["method"] not in keywords:
+            start = event.start("receiver")
+            before = start
+            while before > 0 and body[before - 1].isspace():
+                before -= 1
+            # A field in `obj . local.method()` is not the local named `local`.
+            if before and (body[before - 1] == "." or body[max(0, before - 2) : before] in {"->", "::"}):
+                continue
+            receiver = event["receiver"]
+            for _, locals_in_scope in reversed(scopes):
+                if receiver in locals_in_scope:
+                    owner = locals_in_scope[receiver]
+                    if owner:
+                        calls[start] = (owner, event["method"])
+                    break
     return calls
 
 
@@ -136,6 +189,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
 
     symbols: list[SymbolNode] = []
     raw_calls: dict[str, list[str]] = {}
+    qualified_calls: dict[str, list[tuple[str, str]]] = {}
     seen_ids: set[str] = set()
 
     implicit_names = _IMPLICIT_NAMES.get(language, set())
@@ -176,7 +230,10 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
             )
         )
         if kind != "class":
-            raw_calls[sym_id] = _extract_calls(clean[open_brace + 1 : close_idx], keywords)
+            body = clean[open_brace + 1 : close_idx]
+            raw_calls[sym_id] = _extract_calls(body, keywords)
+            if language in {"java", "cpp"} and (typed_calls := _typed_local_calls(body, language)):
+                qualified_calls[sym_id] = list(typed_calls.values())
         return close_idx
 
     if language == "go":
@@ -265,4 +322,4 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
     occurrences.update(_STRING_IDENT_RE.findall(source))
     occurrences.subtract(Counter(sym.name for sym in symbols))
     refs = {name for name, cnt in occurrences.items() if cnt > 0 and name not in keywords}
-    return ParsedFile(symbols=symbols, raw_calls=raw_calls, imports=imports, refs=refs)
+    return ParsedFile(symbols=symbols, raw_calls=raw_calls, qualified_calls=qualified_calls, imports=imports, refs=refs)
