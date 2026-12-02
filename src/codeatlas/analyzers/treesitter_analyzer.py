@@ -12,7 +12,8 @@ from typing import Any
 
 from ..models import SymbolNode
 from .base import ParsedFile
-from .js_analyzer import _extract_svelte_scripts
+from .c_family_analyzer import _typed_local_calls
+from .js_analyzer import _extract_svelte_scripts, _strip_comments_and_strings
 
 _TS_LANG_MAP: dict[str, str] = {
     "javascript": "javascript",
@@ -132,6 +133,32 @@ def _extract_call_target(node: Any, source_bytes: bytes) -> str | None:
     return None
 
 
+def _typed_calls_by_byte(body: Any, source_bytes: bytes, language: str) -> dict[int, tuple[str, str]]:
+    text = _node_text(body, source_bytes)
+    calls = _typed_local_calls(_strip_comments_and_strings(text), language)
+    byte_position = body.start_byte
+    previous = 0
+    by_byte = {}
+    for position, call in calls.items():
+        byte_position += len(text[previous:position].encode("utf-8"))
+        by_byte[byte_position] = call
+        previous = position
+    return by_byte
+
+
+def _cpp_method_declarator(node: Any, source_bytes: bytes, class_names: set[str]) -> tuple[str, str] | None:
+    """Recognize an out-of-line definition of a class declared in this file."""
+    decl = node.child_by_field_name("declarator")
+    while decl is not None:
+        if decl.type == "qualified_identifier":
+            parts = [part.strip() for part in _node_text(decl, source_bytes).split("::")]
+            if len(parts) >= 2 and parts[-2] in class_names:
+                return parts[-2], parts[-1]
+            return None
+        decl = decl.child_by_field_name("declarator")
+    return None
+
+
 def analyze_with_treesitter(source: str, rel_path: str, language: str) -> ParsedFile | None:
     """Analyze JS/TS/Svelte/Go/Rust/Java/C/C++ via Tree-sitter when installed.
 
@@ -160,6 +187,7 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
 
     symbols: list[SymbolNode] = []
     raw_calls: dict[str, list[str]] = {}
+    qualified_calls: dict[str, list[tuple[str, str]]] = {}
     imports: list[str] = []
     seen_ids: set[str] = set()
 
@@ -173,7 +201,8 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
         return alt
 
     class_stack: list[str] = []
-    func_stack: list[str] = []
+    class_names: set[str] = set()
+    func_stack: list[tuple[str, dict[int, tuple[str, str]]]] = []
     # Stack items: (action, node) where 0 = enter, 1 = exit class, 2 = exit func
     stack: list[tuple[int, Any]] = [(0, tree.root_node)]
 
@@ -225,6 +254,7 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
                         parent=class_stack[-1] if class_stack else None,
                     )
                 )
+                class_names.add(name)
                 class_stack.append(name)
                 stack.append((1, None))
                 for child in reversed(node.children):
@@ -244,6 +274,8 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
                 start_line = node.start_point[0] + 1
                 end_line = max(start_line, node.end_point[0] + 1)
                 parent_cls = class_stack[-1] if class_stack else None
+                if language == "cpp" and (member := _cpp_method_declarator(node, source_bytes, class_names)):
+                    parent_cls, name = member
                 kind = "method" if parent_cls and not func_stack else "function"
                 qname = f"{parent_cls}.{name}" if parent_cls else name
                 sym_id = unique_id(qname, start_line)
@@ -260,7 +292,10 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
                     )
                 )
                 raw_calls.setdefault(sym_id, [])
-                func_stack.append(sym_id)
+                typed_calls = {}
+                if language in {"java", "cpp"} and (body := node.child_by_field_name("body")) is not None:
+                    typed_calls = _typed_calls_by_byte(body, source_bytes, language)
+                func_stack.append((sym_id, typed_calls))
                 stack.append((2, None))
                 for child in reversed(node.children):
                     stack.append((0, child))
@@ -269,9 +304,12 @@ def analyze_with_treesitter(source: str, rel_path: str, language: str) -> Parsed
         if ntype in _CALL_NODE_TYPES and func_stack:
             target = _extract_call_target(node, source_bytes)
             if target and target not in _IGNORED_CALL_NAMES:
-                raw_calls[func_stack[-1]].append(target)
+                caller, typed_calls = func_stack[-1]
+                raw_calls[caller].append(target)
+                if (call := typed_calls.get(node.start_byte)) and call[1] == target:
+                    qualified_calls.setdefault(caller, []).append(call)
 
         for child in reversed(node.children):
             stack.append((0, child))
 
-    return ParsedFile(symbols=symbols, raw_calls=raw_calls, imports=imports)
+    return ParsedFile(symbols=symbols, raw_calls=raw_calls, qualified_calls=qualified_calls, imports=imports)
