@@ -45,3 +45,5 @@ class ParsedFile:
     class_bases: dict[str, list[str]] = field(default_factory=dict)
     self_refs: set[str] = field(default_factory=set)
     module_refs: set[tuple[str, str]] = field(default_factory=set)
+    # Definite bare occurrences from a legacy analyzer whose raw_calls still include members.
+    bare_calls: dict[str, list[str]] = field(default_factory=dict)

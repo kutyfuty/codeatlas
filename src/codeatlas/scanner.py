@@ -552,6 +552,9 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
             for raw_owner, raw_meth in qcallees:
                 resolved_owner = parsed.aliases.get(raw_owner, raw_owner)
                 target = resolve(f"{resolved_owner}.{raw_meth}", caller_node, _MEMBER_KINDS if split else None)
+                if file_lang.get(rel_posix) == "rust" and (target is None or target.parent != resolved_owner):
+                    # Keep the legacy fallback when the new Rust hint cannot bind its exact owner.
+                    continue
                 add_edge(caller_id, target)
                 if split and target is not None:
                     for ov in overrides(target):
@@ -564,15 +567,22 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         for caller_id, callees in parsed.raw_calls.items():
             caller_node = node_map.get(caller_id)
             skip_counts = consumed_per_caller.get(caller_id)
+            bare_occurrences = parsed.bare_calls.get(caller_id)
+            bare_counts = Counter(bare_occurrences) if skip_counts and bare_occurrences else None
             for raw_callee in callees:
+                kinds = bare_kinds
                 if skip_counts and skip_counts[raw_callee] > 0:
-                    skip_counts[raw_callee] -= 1
-                    continue
+                    if bare_counts and bare_counts[raw_callee] > 0:
+                        bare_counts[raw_callee] -= 1
+                        kinds = _BARE_KINDS
+                    else:
+                        skip_counts[raw_callee] -= 1
+                        continue
                 if (rel_posix, raw_callee) in by_file_and_name:
                     callee_name = raw_callee
                 else:
                     callee_name = parsed.aliases.get(raw_callee, raw_callee)
-                add_edge(caller_id, resolve(callee_name, caller_node, bare_kinds))
+                add_edge(caller_id, resolve(callee_name, caller_node, kinds))
 
         if not split:
             # Structural analyzers only report which names occur beyond their declaration;

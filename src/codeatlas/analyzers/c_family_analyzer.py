@@ -54,6 +54,23 @@ _RUST_FN_RE = re.compile(
 )
 _RUST_USE_RE = re.compile(r"""(?:^|\n)\s*use\s+([A-Za-z_][\w:]*)\s*;""")
 
+
+# Keep declaration lookaheads and call openers zero-width so punctuation and
+# calls inside an initializer are still visited in source order.
+_RUST_CALL_EVENT_RE = re.compile(
+    r"(?:\A|(?<=[;{}]))\s*let\s+(?:mut\s+)?(?P<local>[A-Za-z_]\w*)"
+    r"(?:(?=\s*:\s*(?:[A-Za-z_]\w*\s*::\s*)*(?P<annotation>[A-Za-z_]\w*)\s*[=;])"
+    r"|(?=\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*(?P<constructor>[A-Z]\w*)\s*::\s*new\s*(?P<open>\())"
+    r")?"
+    r"|(?<![\w.])(?P<owner>[A-Za-z_]\w*)\s*::\s*(?P<associated>[A-Za-z_]\w*)(?=\s*\()"
+    r"|(?<![\w.:])(?P<receiver>[A-Za-z_]\w*)\s*\.\s*(?P<method>[A-Za-z_]\w*)(?=\s*\()"
+    r"|\.\s*[A-Za-z_]\w*(?=\s*\()"
+    r"|(?<![.\w:])(?P<bare>[A-Za-z_]\w*)(?=\s*\()"
+    r"|(?P<delimiter>[{}()\[\];])"
+)
+_RUST_PAREN_RE = re.compile(r"[()]")
+_RUST_SEMICOLON_RE = re.compile(r"\s*;")
+
 # Java / C / C++ classes & functions/methods (no nested quantifiers to avoid ReDoS)
 _CLASS_STRUCT_RE = re.compile(
     r"""(?:^|[\n;{}])\s*(?:(?:public|private|protected|abstract|final|static)\s+)*(?:class|struct|interface)\s+([A-Za-z_]\w*)[^{;]*\{""",
@@ -82,6 +99,72 @@ def _extract_calls(body: str, keywords: frozenset[str] = _C_FAMILY_KEYWORDS) -> 
     calls = [m.group(1) for m in _CALL_RE.finditer(body) if m.group(1) not in keywords]
     calls.extend(m.group(1) for m in _MEMBER_CALL_RE.finditer(body) if m.group(1) not in keywords)
     return calls
+
+
+def _rust_constructor_ends_statement(body: str, opening: int) -> bool:
+    """Infer a type only when the constructor is the whole initializer."""
+    depth = 1
+    for token in _RUST_PAREN_RE.finditer(body, opening + 1):
+        depth += 1 if token[0] == "(" else -1
+        if depth == 0:
+            return _RUST_SEMICOLON_RE.match(body, token.end()) is not None
+    return False
+
+
+def _extract_rust_calls(
+    body: str, parent: str | None, keywords: frozenset[str],
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Collect definite bare and type-qualified Rust calls."""
+    scopes: list[dict[str, str | None]] = [{}]
+    pending: dict[tuple[int, int], tuple[str, str | None]] = {}
+    expression_depth = 0
+    bare: list[str] = []
+    qualified: list[tuple[str, str]] = []
+
+    for event in _RUST_CALL_EVENT_RE.finditer(body):
+        if (local := event["local"]) is not None:
+            owner = event["annotation"]
+            if owner is None and event["constructor"] and _rust_constructor_ends_statement(body, event.start("open")):
+                owner = event["constructor"]
+            # A shadowing declaration's initializer still sees the old binding.
+            pending[len(scopes), expression_depth] = (local, parent if owner == "Self" else owner)
+        elif (owner := event["owner"]) is not None:
+            method = event["associated"]
+            if method in keywords:
+                continue
+            if owner == "Self":
+                if parent is not None:
+                    qualified.append((parent, method))
+            elif owner[0].isupper():
+                qualified.append((owner, method))
+        elif (receiver := event["receiver"]) is not None:
+            method = event["method"]
+            if method in keywords:
+                continue
+            owner = next((scope[receiver] for scope in reversed(scopes) if receiver in scope), None)
+            if owner is not None:
+                qualified.append((owner, method))
+        elif (function := event["bare"]) is not None:
+            if function not in keywords:
+                bare.append(function)
+        else:
+            match event["delimiter"]:
+                case "{":
+                    scopes.append({})
+                case "}":
+                    pending.pop((len(scopes), expression_depth), None)
+                    if len(scopes) > 1:
+                        scopes.pop()
+                case "(" | "[":
+                    expression_depth += 1
+                case ")" | "]":
+                    expression_depth = max(0, expression_depth - 1)
+                case ";":
+                    if (binding := pending.pop((len(scopes), expression_depth), None)) is not None:
+                        local, owner = binding
+                        scopes[-1][local] = owner
+
+    return bare, qualified
 
 
 def _innermost_parent(pos: int, spans: list[tuple[int, int, str]]) -> str | None:
@@ -136,6 +219,8 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
 
     symbols: list[SymbolNode] = []
     raw_calls: dict[str, list[str]] = {}
+    qualified_calls: dict[str, list[tuple[str, str]]] = {}
+    bare_calls: dict[str, list[str]] = {}
     seen_ids: set[str] = set()
 
     implicit_names = _IMPLICIT_NAMES.get(language, set())
@@ -176,7 +261,14 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
             )
         )
         if kind != "class":
-            raw_calls[sym_id] = _extract_calls(clean[open_brace + 1 : close_idx], keywords)
+            body = clean[open_brace + 1 : close_idx]
+            raw_calls[sym_id] = _extract_calls(body, keywords)
+            if language == "rust":
+                bare, qualified = _extract_rust_calls(body, parent, keywords)
+                if bare:
+                    bare_calls[sym_id] = bare
+                if qualified:
+                    qualified_calls[sym_id] = qualified
         return close_idx
 
     if language == "go":
@@ -265,4 +357,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
     occurrences.update(_STRING_IDENT_RE.findall(source))
     occurrences.subtract(Counter(sym.name for sym in symbols))
     refs = {name for name, cnt in occurrences.items() if cnt > 0 and name not in keywords}
-    return ParsedFile(symbols=symbols, raw_calls=raw_calls, imports=imports, refs=refs)
+    return ParsedFile(
+        symbols=symbols, raw_calls=raw_calls, qualified_calls=qualified_calls,
+        imports=imports, refs=refs, bare_calls=bare_calls,
+    )
