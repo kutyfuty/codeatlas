@@ -26,8 +26,12 @@ _FUNC_DECL_RE = re.compile(
     r"""(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{""",
 )
 _ARROW_DECL_RE = re.compile(
-    r"""(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>\s*\{""",
+    r"(?<![\w$])(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*"
+    # A type annotation can span lines, but must stop before another declaration.
+    r"(?::(?:(?!\b(?:const|let|var)\s)[^=;])+)?=\s*(?:async\s+)?"
+    r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>",
 )
+_ARROW_BODY_PREFIX_RE = re.compile(r"\s*(?:(?://[^\n]*|/\*[\s\S]*?\*/)\s*)*")
 _CLASS_DECL_RE = re.compile(
     r"""(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)(?:\s+(?:extends|implements)\s+([A-Za-z_$][\w$.<> ,]*))?\s*\{""",
 )
@@ -101,6 +105,8 @@ def _regex_allowed_at(code: str, idx: int) -> bool:
         j -= 1
     if j < 0 or code[j] == "\n" or code[j] in _REGEX_PREV_CHARS:
         return True
+    if j > 0 and code[j - 1 : j + 1] == "=>":
+        return True
     return code[max(0, j - 5) : j + 1].endswith(_REGEX_PREV_WORDS)
 
 
@@ -143,6 +149,22 @@ def _find_matching_brace(code: str, open_idx: int) -> int:
             if depth == 0:
                 return idx
     return len(code) - 1
+
+
+def _find_expression_end(code: str, start: int) -> int:
+    """Return the first character outside an arrow's expression body."""
+    depth = 0
+    for idx in range(start, len(code)):
+        char = code[idx]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                return idx
+            depth -= 1
+        elif depth == 0 and char in ",;\n":
+            return idx
+    return len(code)
 
 
 def _build_line_index(code: str) -> list[int]:
@@ -256,7 +278,7 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
     clean = _strip_comments_and_strings(working)
     newlines = _build_line_index(clean)
 
-    # Collect raw spans: (decl_start, open_brace, close_brace, name, kind)
+    # Collect spans: (decl_start, before_body, body_end, name, kind)
     raw_spans: list[tuple[int, int, int, str, str]] = []
     seen_open_braces: set[int] = set()
 
@@ -306,7 +328,18 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
     # 2. Functions and const/let/var arrow functions (including nested scopes)
     for pattern in (_FUNC_DECL_RE, _ARROW_DECL_RE):
         for match in pattern.finditer(clean):
-            add_span(match.group(1), "function", match.start(), match.end() - 1)
+            body_start = match.end() - 1
+            if pattern is _ARROW_DECL_RE:
+                # The original source distinguishes leading string literals from comments.
+                prefix = _ARROW_BODY_PREFIX_RE.match(working, match.end())
+                body_start = prefix.end()
+            if clean.startswith("{", body_start):
+                add_span(match.group(1), "function", match.start(), body_start)
+            else:
+                body_end = _find_expression_end(clean, body_start)
+                if body_start == body_end:
+                    continue
+                raw_spans.append((match.start(), body_start - 1, body_end, match.group(1), "function"))
             if match.group(0).lstrip().startswith("export"):
                 # Exported functions are the module's public API, including framework
                 # conventions such as Cloudflare/Next.js `export function onRequest()`.
@@ -331,7 +364,7 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
     class_bases: dict[str, list[str]] = {}
     seen_ids: set[str] = set()
 
-    for idx, (decl_start, open_brace, close_idx, name, kind) in enumerate(raw_spans):
+    for idx, (decl_start, before_body, close_idx, name, kind) in enumerate(raw_spans):
         while scope_stack and scope_stack[-1][0] < decl_start:
             scope_stack.pop()
 
@@ -366,9 +399,9 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
                     break
                 if c_close <= close_idx and (not children or c_start > children[-1][1]):
                     children.append((c_start, c_close))
-            body = _without_children(clean, open_brace + 1, close_idx, children)
+            body = _without_children(clean, before_body + 1, close_idx, children)
             bare, this_calls, untyped, qcalls, mcalls = _extract_calls(
-                body, clean[decl_start:open_brace], module_names
+                body, clean[decl_start:before_body], module_names
             )
             raw_calls[sym_id] = bare
             if this_calls:
