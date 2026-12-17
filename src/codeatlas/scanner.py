@@ -302,6 +302,37 @@ _BARE_KINDS = frozenset({"function", "class"})
 _MEMBER_KINDS = frozenset({"method"})
 
 
+def _resolve_ruby_target(
+    name: str,
+    caller: SymbolNode | None,
+    kinds: frozenset[str] | None,
+    caller_file: str,
+    imports: list[str],
+    by_file_and_name: dict[tuple[str, str], list[SymbolNode]],
+) -> SymbolNode | None:
+    """Use Ruby receiver kind and literal file paths instead of global name guesses."""
+    _, qualified, method = name.rpartition(".")
+    selector = name
+    if not qualified and kinds == _MEMBER_KINDS:
+        if caller is None or not caller.parent:
+            return None
+        separator = "#" if caller.id.endswith("#" + caller.name) else "."
+        selector = f"{caller.parent}{separator}{name}"
+
+    def matches(path: str) -> list[SymbolNode]:
+        return [
+            node for node in by_file_and_name.get((path, method or name), ())
+            if node.language == "ruby" and node.id == f"{path}::{selector}"
+            and (kinds is None or node.kind in kinds)
+        ]
+
+    local = matches(caller_file)
+    if local:
+        return local[0]
+    imported = [node for path in imports for node in matches(path)]
+    return imported[0] if len(imported) == 1 else None
+
+
 def _resolve_module_member(
     module: str,
     name: str,
@@ -413,7 +444,8 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
     for node in all_nodes:
         node_map[node.id] = node
         by_file_and_name[(node.file, node.name)].append(node)
-        by_name[node.name].append(node)
+        if node.language != "ruby":
+            by_name[node.name].append(node)
         if node.file not in file_meta:
             c_path = Path(node.file)
             base = c_path.name.split(".", 1)[0]  # "offline.svelte.ts" -> "offline"
@@ -439,7 +471,7 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                         children[b].add(cls_node.name)
     methods_by_class_name: dict[tuple[str, str], list[SymbolNode]] = defaultdict(list)
     for n in all_nodes:
-        if n.kind == "method" and n.parent:
+        if n.kind == "method" and n.parent and n.language != "ruby":
             methods_by_class_name[(n.parent, n.name)].append(n)
 
     bases_of: dict[str, set[str]] = defaultdict(set)
@@ -502,7 +534,8 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
 
     def overrides(target: SymbolNode) -> list[SymbolNode]:
         """Same-named methods in project subclasses (at most 12), cached per target."""
-        if target.kind != "method" or not target.parent or target.parent not in children:
+        if (target.language == "ruby" or target.kind != "method"
+                or not target.parent or target.parent not in children):
             return []
         cached = overrides_cache.get(target.id)
         if cached is None:
@@ -519,6 +552,7 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
     for rel_posix, parsed in parsed_files:
         import_paths = _build_import_paths(parsed.imports)
         split = parsed.split_calls
+        is_ruby = file_lang.get(rel_posix) == "ruby"
 
         def resolve(
             name: str,
@@ -529,10 +563,15 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         ) -> SymbolNode | None:
             key = (rel_posix, caller_node.id if caller_node else None, name, kinds, global_fallback, strict_imports)
             if key not in resolve_cache:
-                resolve_cache[key] = _resolve_target(
-                    name, caller_node, rel_posix, import_paths, by_file_and_name, by_name, file_meta,
-                    kinds, global_fallback, strict_imports,
-                )
+                if is_ruby:
+                    resolve_cache[key] = _resolve_ruby_target(
+                        name, caller_node, kinds, rel_posix, parsed.imports, by_file_and_name,
+                    )
+                else:
+                    resolve_cache[key] = _resolve_target(
+                        name, caller_node, rel_posix, import_paths, by_file_and_name, by_name, file_meta,
+                        kinds, global_fallback, strict_imports,
+                    )
             return resolve_cache[key]
 
         def module_member(module: str, name: str) -> SymbolNode | None:
@@ -671,7 +710,7 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
 
     # Classes that extend something outside the repo (discord.py Cog/View, Django View, unittest,
     # React.Component, BaseHTTPRequestHandler...) get public methods called by that framework.
-    project_classes = {n.name for n in all_nodes if n.kind == "class"}
+    project_classes = {n.name for n in all_nodes if n.kind == "class" and n.language != "ruby"}
     framework_classes: set[tuple[str, str]] = set()
     for _rel, parsed in parsed_files:
         for class_id, bases in parsed.class_bases.items():

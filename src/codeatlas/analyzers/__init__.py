@@ -10,6 +10,7 @@ from .base import ParsedFile
 from .c_family_analyzer import analyze_c_family
 from .js_analyzer import analyze_js
 from .python_analyzer import analyze_python
+from .ruby_analyzer import analyze_ruby
 from .treesitter_analyzer import analyze_with_treesitter, has_treesitter
 
 MAX_ANALYZE_BYTES = 2_000_000
@@ -24,6 +25,7 @@ EXTENSION_LANGUAGE: dict[str, str] = {
     ".svelte": "svelte",
     ".go": "go",
     ".rs": "rust",
+    ".rb": "ruby",
     ".java": "java",
     ".c": "c",
     ".h": "c",
@@ -114,6 +116,8 @@ def _analyze_uncached(path: Path, rel_path: str, lang: str, size: int) -> tuple[
     line_count = source.count("\n") + (1 if source else 0)
     if lang == "python":
         parsed = analyze_python(source, rel_path)
+    elif lang == "ruby":
+        parsed = analyze_ruby(source, rel_path)
     else:
         parsed = analyze_with_treesitter(source, rel_path, language=lang)
         if parsed is None:

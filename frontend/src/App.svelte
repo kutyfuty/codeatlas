@@ -126,6 +126,7 @@
     svelte: '#f97316',
     go: '#14b8a6',
     rust: '#ef4444',
+    ruby: '#fb7185',
     java: '#a855f7',
     c: '#64748b',
     cpp: '#ec4899',

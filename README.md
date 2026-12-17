@@ -91,7 +91,7 @@ Works the same on **Linux, macOS and Windows** (Python 3.10+, nothing to compile
 
 Windows paths (`src\app.py`), CRLF line endings, symlinked project folders and legacy console encodings are covered by the test suite. `codeatlas diff`, `--baseline` and `impact` need `git` on the PATH; everything else works without it.
 
-Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
+Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`). Ruby support is structural and covers classes, modules, methods and parenthesized calls with statically known receivers. Literal require_relative paths are scoped to the calling file. Calls without parentheses and dynamic receivers are not resolved.
 
 ### Exclude files from the graph
 
